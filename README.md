@@ -106,7 +106,7 @@ declares the commands, options and usage text, and `make build` compiles it to
 ```bash
 make build      # cargo build + compile the wrapper (needs ../scriptopotamus built: make build there)
 make test
-make install    # /usr/local/bin/bloat and bloat-core
+make install    # ~/.local/bin/bloat and bloat-core (override with INSTALL_DIR)
 ```
 
 `bloat-core` depends on the `scriptopotamus` crate (the scrippo compiler) by path, so

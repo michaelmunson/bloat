@@ -17,10 +17,17 @@ pub enum Target {
     Source(String),
 }
 
-/// A bare name (`shell`) is a registry lookup. Anything with a path separator, a scheme,
-/// or a leading dot is a source, so `./shell` names a local directory called `shell`.
+/// Whether `arg` is a registry lookup (`shell`, `llm/shellm`, `a/b/c`).
+/// Every `/`-separated segment must be a bare name (no leading dots, schemes, or extensions).
+pub fn is_registry_path(arg: &str) -> bool {
+    !arg.is_empty() && arg.split('/').all(paths::is_bare_name)
+}
+
+/// A bare name (`shell`) or exact relative package path (`llm/shellm`) is a registry lookup.
+/// Anything with a scheme, extension, or leading `.` / `/` / `~` is a source, so `./shell`
+/// names a local directory called `shell`.
 pub fn classify(arg: &str) -> Target {
-    if paths::is_bare_name(arg) {
+    if is_registry_path(arg) {
         Target::Registry(arg.to_string())
     } else {
         Target::Source(arg.to_string())
@@ -220,6 +227,62 @@ pub fn select_entries(
         }
     }
     Ok(selected)
+}
+
+/// Resolve one entry from a registry using exact path rules (no recursive search):
+/// - `<name>` looks only for `<name>/<name>.scrippo`.
+/// - `<dir>/<name>` (or deeper `<a/b/c>`) looks for `<path>.scrippo` or `<path>/<last>.scrippo`.
+pub fn select_registry_entry(
+    source: &Path,
+    files: &[PathBuf],
+    spec: &str,
+) -> Result<Option<Entry>> {
+    if !is_registry_path(spec) {
+        bail!("invalid registry package path: {spec}");
+    }
+    let segments: Vec<&str> = spec.split('/').collect();
+    let last = segments[segments.len() - 1];
+    let candidates = if segments.len() == 1 {
+        vec![PathBuf::from(format!("{last}/{last}.scrippo"))]
+    } else {
+        vec![
+            PathBuf::from(format!("{spec}.scrippo")),
+            PathBuf::from(format!("{spec}/{last}.scrippo")),
+        ]
+    };
+    let matches: Vec<&PathBuf> = candidates
+        .iter()
+        .filter(|candidate| files.iter().any(|file| file == *candidate))
+        .collect();
+    if matches.len() > 1 {
+        bail!(
+            "ambiguous registry path '{spec}': matches both {} and {}",
+            matches[0].display(),
+            matches[1].display()
+        );
+    }
+    let Some(relative) = matches.first() else {
+        return Ok(None);
+    };
+    match read_entry(&source.join(relative), relative)? {
+        Some(entry) => Ok(Some(entry)),
+        None => bail!(
+            "{}: not an installable file (expected @info with --name and --version)",
+            relative.display()
+        ),
+    }
+}
+
+/// Read an installable entry at an exact relative path inside a staged source.
+pub fn select_entry_at(
+    source: &Path,
+    files: &[PathBuf],
+    relative: &Path,
+) -> Result<Option<Entry>> {
+    if !files.iter().any(|file| file == relative) {
+        return Ok(None);
+    }
+    read_entry(&source.join(relative), relative)
 }
 
 /// Like [`select_entries`] over the whole source, but skips files that fail to parse

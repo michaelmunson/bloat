@@ -22,7 +22,7 @@ bloat init                         # create .scrippo in this directory
 bloat new <name> [-g]              # create a starter file in lib, open your editor
 bloat edit <name> [-g]             # open a file you wrote
 bloat delete <name> [-g]           # delete one, after asking
-bloat install <name>... [-g]       # registry names, Git URLs/repositories, or directories
+bloat install <name>... [-g] [--as <alias>] # registry paths, Git URLs/repos, or directories
 bloat update [<name>...] [-g]      # one or more installs, `scrippo`, or everything in scope
 bloat uninstall <name>... [-g]
 bloat list [-g]
@@ -44,9 +44,15 @@ still searched. `--package` and `--script` in `@info` are accepted and ignored.
 
 ## `<name>`
 
-* A bare name (`shell`) is installed from the configured registry.
+* A registry path (`shell`, `llm/shellm`, or nested `a/b/c`) is installed from the configured
+  registry without recursive search:
+  - `bloat install <name>` looks for `<name>/<name>.scrippo` at the registry root.
+  - `bloat install <dir>/<script>` installs `<dir>/<script>.scrippo` (or `<dir>/<script>/<script>.scrippo`
+    for a nested package directory).
+* Use `--as <alias>` when installing a single package to install it under a different name
+  (for example `bloat install tropolab --as tropo`).
 * Anything else is a source: a Git URL, a Git checkout, or a plain directory. Use `./name` for
-  a directory whose name is also a valid registry name.
+  a directory whose name is also a valid registry path.
 * `install --tag <version>` pins a stable Git tag (`1.2.3` or `v1.2.3`).
 
 From a Git repository or directory, Bloat installs every `.scrippo` file whose `@info`
@@ -87,8 +93,9 @@ interactive terminal; otherwise `new` just creates the file.
 ## Registry
 
 The default registry is <https://github.com/michaelmunson/bloat-registry>; change it with
-`bloat configure registry=<url>` (a Git URL or a directory). It is a repository of
-`.scrippo` files with `@info`, in any layout. Registries
+`bloat configure registry=<url>` (a Git URL or a directory). Packages are organized in directories
+and addressed by exact path (`<name>` resolves to `<name>/<name>.scrippo`; other scripts require
+their path such as `llm/shellm`). Registries
 are not tagged: an entry's version is its `@info --version` on the default branch, and `update`
 installs it when that version is higher than the installed one.
 

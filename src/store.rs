@@ -61,6 +61,9 @@ pub struct Manifest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestEntry {
     pub name: String,
+    /// Original `@info --name` when installed under a custom `--as` alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<String>,
     pub version: String,
     #[serde(default)]
     pub description: String,
@@ -74,6 +77,12 @@ pub struct ManifestEntry {
     pub autoload: bool,
     #[serde(default)]
     pub source: String,
+}
+
+impl ManifestEntry {
+    pub fn source_name(&self) -> &str {
+        self.original_name.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// One installed source.

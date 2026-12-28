@@ -15,7 +15,7 @@ pub fn emit(words: &[String]) {
 }
 
 pub fn candidates(words: &[String]) -> Vec<String> {
-    if words.last().is_some_and(|w| w == "--tag") {
+    if words.last().is_some_and(|w| w == "--tag" || w == "--as") {
         return Vec::new();
     }
 
@@ -88,7 +88,7 @@ fn positional_words(words: &[String]) -> Vec<String> {
             i += 1;
             continue;
         }
-        if !after_double_dash && word == "--tag" {
+        if !after_double_dash && (word == "--tag" || word == "--as") {
             i += 2;
             continue;
         }

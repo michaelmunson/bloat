@@ -11,6 +11,8 @@ use std::process::{Command, Stdio};
 pub struct Request {
     pub target: Target,
     pub tag: Option<String>,
+    /// Optional custom name (`--as`) when installing a single entry.
+    pub alias: Option<String>,
     pub global: bool,
     /// The configured registry, used for [`Target::Registry`].
     pub registry: String,
@@ -34,12 +36,34 @@ pub enum Outcome {
     UpToDate { names: Vec<String>, version: String },
 }
 
+struct ExistingEntry {
+    installed_name: String,
+    original_name: String,
+    source: String,
+}
+
+enum Selection {
+    /// Install all installable entries from a Git repository or plain directory.
+    All,
+    /// Install one entry from a registry using exact path resolution.
+    RegistryPath(String),
+    /// Update previously installed entries, preserving aliases and exact source paths.
+    Existing(Vec<ExistingEntry>),
+}
+
+struct PlannedEntry {
+    installed_name: String,
+    original_name: Option<String>,
+    entry: Entry,
+}
+
 /// Where an install comes from and which of its entries to take.
 struct Origin {
     repository: String,
     revision: Revision,
     registry: Option<String>,
-    names: Option<Vec<String>>,
+    selection: Selection,
+    alias: Option<String>,
     id: Option<String>,
 }
 
@@ -47,8 +71,12 @@ pub fn install(request: &Request) -> Result<Installed> {
     if let Some(tag) = &request.tag {
         source::version_tag(tag).context("--tag must be a stable version such as 1.2.3 or v1.2.3")?;
     }
+    let alias = match &request.alias {
+        Some(alias) => Some(crate::create::validate_target_name(alias)?),
+        None => None,
+    };
     let origin = match &request.target {
-        Target::Registry(name) => {
+        Target::Registry(spec) => {
             if request.tag.is_some() {
                 bail!("--tag applies to Git repositories, not registry names");
             }
@@ -56,8 +84,9 @@ pub fn install(request: &Request) -> Result<Installed> {
                 repository: source::normalize_repository(&request.registry),
                 revision: Revision::Head,
                 registry: Some(request.registry.clone()),
-                names: Some(vec![name.clone()]),
-                id: Some(name.clone()),
+                selection: Selection::RegistryPath(spec.clone()),
+                alias,
+                id: None,
             }
         }
         Target::Source(source) => Origin {
@@ -67,7 +96,8 @@ pub fn install(request: &Request) -> Result<Installed> {
                 .clone()
                 .map_or(Revision::LatestTag, Revision::Tag),
             registry: None,
-            names: None,
+            selection: Selection::All,
+            alias,
             id: None,
         },
     };
@@ -158,14 +188,19 @@ pub fn update_group(group: &Group, global: bool) -> GroupUpdate {
             Revision::LatestTag
         },
         registry: group.manifest.registry.clone(),
-        names: Some(
+        selection: Selection::Existing(
             group
                 .manifest
                 .entries
                 .iter()
-                .map(|entry| entry.name.clone())
+                .map(|entry| ExistingEntry {
+                    installed_name: entry.name.clone(),
+                    original_name: entry.source_name().to_string(),
+                    source: entry.source.clone(),
+                })
                 .collect(),
         ),
+        alias: None,
         id: Some(group.id.clone()),
     };
     let result = execute(&origin, global, Some(group));
@@ -192,11 +227,112 @@ pub fn update(name: Option<&str>, global: bool) -> Result<Vec<GroupUpdate>> {
         .collect())
 }
 
+fn select_planned(
+    origin: &Origin,
+    source: &Path,
+    files: &[PathBuf],
+) -> Result<Vec<PlannedEntry>> {
+    match &origin.selection {
+        Selection::RegistryPath(spec) => {
+            let registry = origin.registry.as_deref().unwrap_or(&origin.repository);
+            let Some(entry) = source::select_registry_entry(source, files, spec)? else {
+                bail!("'{spec}' was not found in registry {registry}");
+            };
+            Ok(vec![plan_entry(entry, origin.alias.as_deref())])
+        }
+        Selection::All => {
+            let entries = source::select_entries(source, files, Path::new(""), None)?;
+            if entries.is_empty() {
+                bail!(
+                    "no installable files found (expected .scrippo files declaring @info with --name and --version)"
+                );
+            }
+            if origin.alias.is_some() && entries.len() != 1 {
+                bail!(
+                    "--as requires a source with a single installable file (found {})",
+                    entries.len()
+                );
+            }
+            Ok(entries
+                .into_iter()
+                .map(|entry| plan_entry(entry, origin.alias.as_deref()))
+                .collect())
+        }
+        Selection::Existing(existing_entries) => {
+            let mut planned = Vec::new();
+            for existing in existing_entries {
+                let found = if origin.registry.is_some() {
+                    if !existing.source.is_empty() {
+                        source::select_entry_at(source, files, Path::new(&existing.source))?
+                    } else {
+                        source::select_registry_entry(source, files, &existing.original_name)?
+                    }
+                } else {
+                    let exact = if !existing.source.is_empty() {
+                        source::select_entry_at(source, files, Path::new(&existing.source))?
+                    } else {
+                        None
+                    };
+                    match exact {
+                        Some(entry) if entry.info.name == existing.original_name => Some(entry),
+                        _ => {
+                            let names = [existing.original_name.clone()];
+                            source::select_entries(source, files, Path::new(""), Some(&names))?
+                                .into_iter()
+                                .find(|entry| entry.info.name == existing.original_name)
+                        }
+                    }
+                };
+                let Some(entry) = found.filter(|entry| entry.info.name == existing.original_name)
+                else {
+                    match &origin.registry {
+                        Some(registry) => {
+                            bail!("'{}' was not found in registry {registry}", existing.original_name)
+                        }
+                        None => bail!(
+                            "'{}' is no longer provided by {}",
+                            existing.original_name,
+                            origin.repository
+                        ),
+                    }
+                };
+                let original_name = if existing.installed_name != entry.info.name {
+                    Some(entry.info.name.clone())
+                } else {
+                    None
+                };
+                planned.push(PlannedEntry {
+                    installed_name: existing.installed_name.clone(),
+                    original_name,
+                    entry,
+                });
+            }
+            if planned.is_empty() {
+                bail!(
+                    "no installable files found (expected .scrippo files declaring @info with --name and --version)"
+                );
+            }
+            Ok(planned)
+        }
+    }
+}
+
+fn plan_entry(entry: Entry, alias: Option<&str>) -> PlannedEntry {
+    match alias {
+        Some(alias) if alias != entry.info.name => PlannedEntry {
+            installed_name: alias.to_string(),
+            original_name: Some(entry.info.name.clone()),
+            entry,
+        },
+        _ => PlannedEntry {
+            installed_name: entry.info.name.clone(),
+            original_name: None,
+            entry,
+        },
+    }
+}
+
 fn execute(origin: &Origin, global: bool, replacing: Option<&Group>) -> Result<Outcome> {
-    let repo_id = match &origin.id {
-        Some(id) => id.clone(),
-        None => source::repository_name(&origin.repository)?.to_string(),
-    };
     let temp = tempfile::Builder::new()
         .prefix("bloat-")
         .tempdir()
@@ -204,28 +340,16 @@ fn execute(origin: &Origin, global: bool, replacing: Option<&Group>) -> Result<O
     let source = temp.path().canonicalize()?.join("source");
     fs::create_dir_all(&source)?;
     let staged = source::stage(&origin.repository, &origin.revision, temp.path(), &source)?;
-    let selected = source::select_entries(
-        &source,
-        &staged.files,
-        Path::new(""),
-        origin.names.as_deref(),
-    )?;
+    let selected = select_planned(origin, &source, &staged.files)?;
 
-    if let Some(names) = &origin.names {
-        for name in names {
-            if !selected.iter().any(|entry| &entry.info.name == name) {
-                match &origin.registry {
-                    Some(registry) => bail!("'{name}' was not found in registry {registry}"),
-                    None => bail!("'{name}' is no longer provided by {}", origin.repository),
-                }
-            }
-        }
-    }
-    if selected.is_empty() {
-        bail!(
-            "no installable files found (expected .scrippo files declaring @info with --name and --version)"
-        );
-    }
+    let repo_id = match &origin.id {
+        Some(id) => id.clone(),
+        None => match &origin.alias {
+            Some(alias) => alias.clone(),
+            None if origin.registry.is_some() => selected[0].installed_name.clone(),
+            None => source::repository_name(&origin.repository)?.to_string(),
+        },
+    };
 
     // Everything is validated before anything is published.
     let tag = match &staged.tag {
@@ -234,15 +358,15 @@ fn execute(origin: &Origin, global: bool, replacing: Option<&Group>) -> Result<O
     };
     let version = source::version_tag(&tag).unwrap();
     let mut names = BTreeSet::new();
-    for entry in &selected {
-        if entry.info.version != version {
+    for item in &selected {
+        if item.entry.info.version != version {
             bail!(
                 "{}: @info version must match the selected tag",
-                entry.relative.display()
+                item.entry.relative.display()
             );
         }
-        if !names.insert(&entry.info.name) {
-            bail!("duplicate entry name: {}", entry.info.name);
+        if !names.insert(&item.installed_name) {
+            bail!("duplicate entry name: {}", item.installed_name);
         }
     }
 
@@ -254,7 +378,7 @@ fn execute(origin: &Origin, global: bool, replacing: Option<&Group>) -> Result<O
         };
         if !newer {
             return Ok(Outcome::UpToDate {
-                names: selected.iter().map(|e| e.info.name.clone()).collect(),
+                names: selected.iter().map(|e| e.installed_name.clone()).collect(),
                 version: group.manifest.tag.clone(),
             });
         }
@@ -287,15 +411,16 @@ fn execute(origin: &Origin, global: bool, replacing: Option<&Group>) -> Result<O
         commit: staged.commit.clone(),
         entries: selected
             .iter()
-            .map(|entry| ManifestEntry {
-                name: entry.info.name.clone(),
-                version: source::version_string(&entry.info.version),
-                description: entry.info.description.clone(),
-                author: entry.info.metadata.author.clone(),
-                license: entry.info.metadata.license.clone(),
-                repository: entry.info.metadata.repository.clone(),
-                autoload: entry.info.metadata.autoload,
-                source: entry.relative.to_string_lossy().into_owned(),
+            .map(|item| ManifestEntry {
+                name: item.installed_name.clone(),
+                original_name: item.original_name.clone(),
+                version: source::version_string(&item.entry.info.version),
+                description: item.entry.info.description.clone(),
+                author: item.entry.info.metadata.author.clone(),
+                license: item.entry.info.metadata.license.clone(),
+                repository: item.entry.info.metadata.repository.clone(),
+                autoload: item.entry.info.metadata.autoload,
+                source: item.entry.relative.to_string_lossy().into_owned(),
             })
             .collect(),
         registry: origin.registry.clone(),
@@ -336,14 +461,14 @@ fn execute(origin: &Origin, global: bool, replacing: Option<&Group>) -> Result<O
         }
     }
 
-    for entry in &selected {
+    for item in &selected {
         for ext in ["scrippo", "bash"] {
-            let path = destination.join(format!("{}.{ext}", entry.info.name));
+            let path = destination.join(format!("{}.{ext}", item.installed_name));
             if fs::symlink_metadata(&path).is_ok() {
                 bail!(
                     "destination already exists: {} (use `bloat update {}` to upgrade)",
                     path.display(),
-                    entry.info.name
+                    item.installed_name
                 );
             }
         }
@@ -362,9 +487,9 @@ fn execute(origin: &Origin, global: bool, replacing: Option<&Group>) -> Result<O
     fs::create_dir(&repo_dir).context("already installed at this destination")?;
     publication.repository = Some(repo_dir.clone());
     fs::rename(&content, repo_dir.join("content"))?;
-    for entry in &selected {
-        let stored = repo_dir.join("content/source").join(&entry.relative);
-        let public = destination.join(format!("{}.scrippo", entry.info.name));
+    for item in &selected {
+        let stored = repo_dir.join("content/source").join(&item.entry.relative);
+        let public = destination.join(format!("{}.scrippo", item.installed_name));
         file_link(&store::relative_path(&destination, &stored), &public)?;
         publication.files.push(public);
     }
@@ -377,16 +502,24 @@ fn execute(origin: &Origin, global: bool, replacing: Option<&Group>) -> Result<O
         commit: staged.commit,
         entries: selected
             .iter()
-            .map(|e| (e.info.name.clone(), source::version_string(&e.info.version)))
+            .map(|item| {
+                (
+                    item.installed_name.clone(),
+                    source::version_string(&item.entry.info.version),
+                )
+            })
             .collect(),
         files: publication.files.clone(),
         replaced: replacing.map(|group| group.manifest.tag.clone()),
     }))
 }
 
-fn directory_tag(entries: &[Entry]) -> Result<String> {
-    let version = &entries[0].info.version;
-    if entries.iter().any(|entry| &entry.info.version != version) {
+fn directory_tag(entries: &[PlannedEntry]) -> Result<String> {
+    let version = &entries[0].entry.info.version;
+    if entries
+        .iter()
+        .any(|item| &item.entry.info.version != version)
+    {
         bail!("directory entries must share one @info version when --tag is omitted");
     }
     Ok(source::version_string(version))
@@ -402,13 +535,14 @@ fn prepare_bundle(
     source: &Path,
     root: &Path,
     content: &Path,
-    entries: &[Entry],
+    entries: &[PlannedEntry],
 ) -> Result<Vec<InstallHook>> {
     let compiled = content.join("compiled");
     fs::create_dir_all(&compiled)?;
     let mut files = BTreeSet::new();
     let mut hooks = Vec::new();
-    for entry in entries {
+    for item in entries {
+        let entry = &item.entry;
         let file = source.join(&entry.relative);
         let program = scriptopotamus::parse::parse_file(&file)?;
         for stmt in &program.body {
@@ -444,7 +578,7 @@ fn prepare_bundle(
         let program = scriptopotamus::compile_for_install(&file, program, source, root)
             .with_context(|| format!("failed to compile {}", entry.relative.display()))?;
         write_compiled(
-            &compiled.join(format!("{}.bash", entry.info.name)),
+            &compiled.join(format!("{}.bash", item.installed_name)),
             &entry.relative,
             &program.bash,
         )?;

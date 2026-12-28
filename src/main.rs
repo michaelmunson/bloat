@@ -55,6 +55,9 @@ enum Command {
         /// Exact stable version tag to install from a Git repository (default: highest)
         #[arg(long, value_name = "VERSION")]
         tag: Option<String>,
+        /// Install under a different name (single package only)
+        #[arg(long = "as", value_name = "NAME")]
+        alias: Option<String>,
     },
     /// Update one or more installs, `scrippo` itself, or everything installed when no name is given
     Update {
@@ -119,7 +122,12 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Edit { name, global } => run_edit(&name, global),
         Command::Delete { name, global } => run_delete(&name, global),
-        Command::Install { names, global, tag } => run_install(&names, global, tag),
+        Command::Install {
+            names,
+            global,
+            tag,
+            alias,
+        } => run_install(&names, global, tag, alias),
         Command::Update { names, global } => run_update(&names, global),
         Command::Uninstall { names, global } => run_uninstall(&names, global),
         Command::List { global } => run_list(global),
@@ -128,16 +136,24 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-fn run_install(names: &[String], global: bool, tag: Option<String>) -> Result<()> {
+fn run_install(
+    names: &[String],
+    global: bool,
+    tag: Option<String>,
+    alias: Option<String>,
+) -> Result<()> {
+    if alias.is_some() && names.len() > 1 {
+        bail!("--as can only be used when installing a single package");
+    }
     if names.len() == 1 {
-        return install_one(&names[0], global, tag);
+        return install_one(&names[0], global, tag, alias);
     }
     if !global {
         store::location(false)?;
     }
     let mut failed = 0;
     for name in names {
-        if let Err(err) = install_one(name, global, tag.clone()) {
+        if let Err(err) = install_one(name, global, tag.clone(), None) {
             failed += 1;
             eprintln!("bloat: {name}: {err:#}");
         }
@@ -148,11 +164,17 @@ fn run_install(names: &[String], global: bool, tag: Option<String>) -> Result<()
     Ok(())
 }
 
-fn install_one(name: &str, global: bool, tag: Option<String>) -> Result<()> {
+fn install_one(
+    name: &str,
+    global: bool,
+    tag: Option<String>,
+    alias: Option<String>,
+) -> Result<()> {
     let target = source::classify(name);
     let request = Request {
         target: target.clone(),
         tag,
+        alias,
         global,
         registry: Config::load()?.registry,
     };
@@ -309,6 +331,7 @@ fn run_info(name: &str, global: bool) -> Result<()> {
                 continue;
             };
             println!("name:        {}", entry.name);
+            field("package", entry.original_name.as_deref());
             println!("version:     {}", entry.version);
             println!("description: {}", entry.description);
             field("author", entry.author.as_deref());
@@ -325,21 +348,21 @@ fn run_info(name: &str, global: bool) -> Result<()> {
     }
     let config = Config::load()?;
     let fetched = registry::fetch(&config.registry)?;
-    let found = fetched.find(name);
-    if found.is_empty() {
-        bail!("'{name}' is not installed and was not found in registry {}", config.registry);
-    }
-    for entry in found {
-        let metadata = &entry.info.metadata;
-        println!("name:        {}", entry.info.name);
-        println!("version:     {}", source::version_string(&entry.info.version));
-        println!("description: {}", entry.info.description);
-        field("author", metadata.author.as_deref());
-        field("license", metadata.license.as_deref());
-        field("repository", metadata.repository.as_deref());
-        println!("source:      registry {}", config.registry);
-        println!("installed:   no (bloat install {name})");
-    }
+    let Some(entry) = fetched.find_exact(name)? else {
+        bail!(
+            "'{name}' is not installed and was not found in registry {}",
+            config.registry
+        );
+    };
+    let metadata = &entry.info.metadata;
+    println!("name:        {}", entry.info.name);
+    println!("version:     {}", source::version_string(&entry.info.version));
+    println!("description: {}", entry.info.description);
+    field("author", metadata.author.as_deref());
+    field("license", metadata.license.as_deref());
+    field("repository", metadata.repository.as_deref());
+    println!("source:      registry {}", config.registry);
+    println!("installed:   no (bloat install {name})");
     Ok(())
 }
 

@@ -5,6 +5,15 @@ use std::path::PathBuf;
 
 const RESERVED_NAMES: [&str; 2] = ["scrippo", "bloat"];
 
+/// Validate a script or alias name, rejecting reserved CLI names.
+pub fn validate_target_name(name: &str) -> Result<String> {
+    let stem = paths::validate_name(name)?;
+    if RESERVED_NAMES.contains(&stem.as_str()) {
+        bail!("cannot use reserved name '{stem}'");
+    }
+    Ok(stem)
+}
+
 /// Create `<name>.scrippo` in the project's `.scrippo/lib` (or the global lib), where it can
 /// be run and imported by name.
 pub fn create(global: bool, name: &str) -> Result<PathBuf> {

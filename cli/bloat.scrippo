@@ -45,7 +45,7 @@ if [[ ${1-} == --complete ]]
   [[ $global == true ]] && args+=(--global)
   core delete "${args[@]}" -- "$name"
 
-#? Install one or more files: each <name> is a registry name, a Git URL or a directory (use ./dir for a directory)
+#? Install one or more files: each <name> is a registry path (e.g. llm or llm/shellm), a Git URL, or a directory (use ./dir for a directory)
 .install(
   name
   [more...]
@@ -53,10 +53,13 @@ if [[ ${1-} == --complete ]]
   [-g / --global]
   #? Exact stable version tag to install from a Git repository (default: highest)
   [--tag<str>]
+  #? Install under a different name (single package only)
+  [--as<str>]
 )
   args=()
   [[ $global == true ]] && args+=(--global)
   [[ -n ${tag-} ]] && args+=(--tag "$tag")
+  [[ -n ${as-} ]] && args+=(--as "$as")
   core install "${args[@]}" -- "$name" "${more[@]}"
 
 #? Update one or more installs, `scrippo` itself, or everything installed when no name is given

@@ -459,16 +459,17 @@ fn a_registry_bundle_keeps_its_imports_and_runs_from_the_stored_bash() {
     fs::write(helpers.join("notes.txt"), "unrelated").unwrap();
     registry.entry("unrelated", "1.0.0", "unused() -> unused\n");
 
-    let entry_dir = registry.0.join("app's files");
-    fs::create_dir(&entry_dir).unwrap();
+    let entry_dir = registry.0.join("app");
+    let quoted_dir = entry_dir.join("sub's dir");
+    fs::create_dir_all(&quoted_dir).unwrap();
     let source = "@info\n  --name app --version 1.0.0\n\
                   @import tools\n\
                   @import scrippo/path\n\
                   @import ./sibling.scrippo --as .sibling\n\
-                  .show()\n  @import ./extra.scrippo\n  one\n  two\n  extra\n  here\n";
+                  .show()\n  @import \"./sub's dir/extra.scrippo\"\n  one\n  two\n  extra\n  here\n";
     fs::write(entry_dir.join("app.scrippo"), source).unwrap();
     fs::write(entry_dir.join("sibling.scrippo"), ".() -> sibling\n").unwrap();
-    fs::write(entry_dir.join("extra.scrippo"), "extra() -> extra\n").unwrap();
+    fs::write(quoted_dir.join("extra.scrippo"), "extra() -> extra\n").unwrap();
     fs::write(registry.0.join("README.md"), "unrelated").unwrap();
     f.ok(&["install", "app"]);
 
@@ -476,8 +477,8 @@ fn a_registry_bundle_keeps_its_imports_and_runs_from_the_stored_bash() {
     let bundle = content.join("source");
     assert_eq!(fs::read_to_string(f.lib().join("app.scrippo")).unwrap(), source);
     for relative in [
-        "app's files/extra.scrippo",
-        "app's files/sibling.scrippo",
+        "app/sub's dir/extra.scrippo",
+        "app/sibling.scrippo",
         "tools/tools.scrippo",
         "tools/helpers/one.bash",
         "tools/helpers/two.bash",
@@ -500,7 +501,7 @@ fn a_registry_bundle_keeps_its_imports_and_runs_from_the_stored_bash() {
     assert!(output.status.success(), "{}", text(&output));
     assert_eq!(
         text(&output),
-        format!("one\ntwo\nextra\n{}\n", bundle.join("app's files").display())
+        format!("one\ntwo\nextra\n{}\n", bundle.join("app").display())
     );
 
     fs::write(
@@ -672,6 +673,12 @@ fn the_scrippo_wrapper_validates_arguments_then_delegates_to_core() {
     assert!(out.status.success(), "{}", text(&out));
     assert!(!f.lib().join("alpha.scrippo").exists());
     assert!(!f.lib().join("beta.scrippo").exists());
+
+    let out = run(&["install", "alpha", "--as", "a-alias"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(f.lib().join("a-alias.scrippo").is_symlink());
+    let out = run(&["uninstall", "a-alias"]);
+    assert!(out.status.success(), "{}", text(&out));
 }
 
 #[test]
@@ -1188,11 +1195,13 @@ fn complete_emits_commands_flags_and_scope_aware_names() {
     }
 
     let install_flags = lines(&["--complete", "--", "install"]);
-    assert_eq!(install_flags, vec!["--global", "--tag", "-g"]);
+    assert_eq!(install_flags, vec!["--as", "--global", "--tag", "-g"]);
     let install_after_global = lines(&["--complete", "--", "install", "-g"]);
-    assert_eq!(install_after_global, vec!["--tag"]);
+    assert_eq!(install_after_global, vec!["--as", "--tag"]);
     let install_after_tag = lines(&["--complete", "--", "install", "--tag"]);
     assert!(install_after_tag.is_empty(), "{install_after_tag:?}");
+    let install_after_as = lines(&["--complete", "--", "install", "--as"]);
+    assert!(install_after_as.is_empty(), "{install_after_as:?}");
 
     let update_local = lines(&["--complete", "--", "update"]);
     assert!(update_local.contains(&"scrippo".into()) && update_local.contains(&"shell".into()) && !update_local.contains(&"llm".into()), "{update_local:?}");
@@ -1213,4 +1222,148 @@ fn complete_emits_commands_flags_and_scope_aware_names() {
 
     let configure_opts = lines(&["--complete", "--", "configure"]);
     assert_eq!(configure_opts, vec!["editor=", "registry="]);
+}
+
+#[test]
+fn registry_install_requires_exact_paths_and_does_not_search_recursively() {
+    let f = Fixture::new();
+    f.init();
+    let registry = f.registry();
+    registry.entry("llm", "1.0.0", ".() -> llm1\n");
+    fs::write(
+        registry.0.join("llm/shellm.scrippo"),
+        "@info\n  --name shellm --version 1.0.0 --description \"shellm\"\n.() -> shellm1\n",
+    )
+    .unwrap();
+    fs::create_dir_all(registry.0.join("nested/pkg")).unwrap();
+    fs::write(
+        registry.0.join("nested/pkg/pkg.scrippo"),
+        "@info\n  --name pkg --version 1.0.0 --description \"nested pkg\"\n.() -> pkg1\n",
+    )
+    .unwrap();
+    fs::write(
+        registry.0.join("nested/pkg/other.scrippo"),
+        "@info\n  --name other --version 1.0.0 --description \"nested other\"\n.() -> other1\n",
+    )
+    .unwrap();
+    // Root-level file outside a matching top-level directory is not resolved by bare name.
+    fs::write(
+        registry.0.join("stray.scrippo"),
+        "@info\n  --name stray --version 1.0.0\n.() -> stray\n",
+    )
+    .unwrap();
+
+    // Bare name installs <name>/<name>.scrippo only.
+    f.ok(&["install", "llm"]);
+    assert_eq!(compiled_output(&f.lib().join("llm.scrippo"), &[]), "llm1\n");
+
+    // Non-matching bare names do not recursively search subdirectories or root files.
+    f.fails(&["install", "shellm"], "'shellm' was not found in registry");
+    f.fails(&["info", "shellm"], "'shellm' is not installed and was not found in registry");
+    f.fails(&["install", "pkg"], "'pkg' was not found in registry");
+    f.fails(&["install", "other"], "'other' was not found in registry");
+    f.fails(&["install", "nested/other"], "'nested/other' was not found in registry");
+    f.fails(&["install", "stray"], "'stray' was not found in registry");
+
+    // Specifying the exact path installs other scripts in that directory and nested directories.
+    let info = f.ok(&["info", "llm/shellm"]);
+    assert!(info.contains("name:        shellm") && info.contains("bloat install llm/shellm"), "{info}");
+
+    f.ok(&["install", "llm/shellm"]);
+    assert_eq!(compiled_output(&f.lib().join("shellm.scrippo"), &[]), "shellm1\n");
+
+    f.ok(&["install", "nested/pkg"]);
+    assert_eq!(compiled_output(&f.lib().join("pkg.scrippo"), &[]), "pkg1\n");
+
+    f.ok(&["install", "nested/pkg/other"]);
+    assert_eq!(compiled_output(&f.lib().join("other.scrippo"), &[]), "other1\n");
+
+    // Updating installed packages from exact paths continues to resolve them without recursion.
+    fs::write(
+        registry.0.join("llm/shellm.scrippo"),
+        "@info\n  --name shellm --version 1.1.0 --description \"shellm\"\n.() -> shellm2\n",
+    )
+    .unwrap();
+    fs::write(
+        registry.0.join("nested/pkg/other.scrippo"),
+        "@info\n  --name other --version 1.1.0 --description \"nested other\"\n.() -> other2\n",
+    )
+    .unwrap();
+    let out = f.ok(&["update", "shellm", "other"]);
+    assert!(out.contains("updated shellm@1.1.0") && out.contains("updated other@1.1.0"), "{out}");
+    assert_eq!(compiled_output(&f.lib().join("shellm.scrippo"), &[]), "shellm2\n");
+    assert_eq!(compiled_output(&f.lib().join("other.scrippo"), &[]), "other2\n");
+}
+
+#[test]
+fn install_as_flag_renames_and_preserves_alias_across_lifecycle() {
+    let f = Fixture::new();
+    f.init();
+    let registry = f.registry();
+    registry.entry("tropolab", "0.1.0", ".() -> tropo1\n");
+    registry.entry("llm", "1.0.0", ".() -> llm1\n");
+    fs::write(
+        registry.0.join("llm/shellm.scrippo"),
+        "@info\n  --name shellm --version 1.0.0\n.() -> shellm1\n",
+    )
+    .unwrap();
+
+    let out = f.ok(&["install", "tropolab", "--as", "tropo"]);
+    assert!(out.contains("installed tropo@0.1.0"), "{out}");
+    assert!(f.lib().join("tropo.scrippo").is_symlink());
+    assert!(!f.lib().join("tropolab.scrippo").exists());
+    assert_eq!(compiled_output(&f.lib().join("tropo.scrippo"), &[]), "tropo1\n");
+
+    let list = f.ok(&["list"]);
+    assert!(list.contains("tropo") && !list.contains("tropolab"), "{list}");
+    let info = f.ok(&["info", "tropo"]);
+    assert!(info.contains("name:        tropo") && info.contains("package:     tropolab"), "{info}");
+    f.fails(&["edit", "tropo"], "was installed by bloat");
+    f.fails(&["delete", "tropo"], "was installed by bloat");
+
+    // Original name and aliased install can coexist independently.
+    f.ok(&["install", "tropolab"]);
+    assert!(f.lib().join("tropolab.scrippo").is_symlink());
+    assert!(f.lib().join("tropo.scrippo").is_symlink());
+
+    // Updating the aliased install preserves the alias name and updates its content.
+    registry.entry("tropolab", "0.2.0", ".() -> tropo2\n");
+    let out = f.ok(&["update", "tropo"]);
+    assert!(out.contains("updated tropo@0.2.0 (was 0.1.0)"), "{out}");
+    assert_eq!(compiled_output(&f.lib().join("tropo.scrippo"), &[]), "tropo2\n");
+    // The non-aliased install is still at 0.1.0 until updated.
+    assert_eq!(compiled_output(&f.lib().join("tropolab.scrippo"), &[]), "tropo1\n");
+
+    f.ok(&["uninstall", "tropo"]);
+    assert!(!f.lib().join("tropo.scrippo").exists());
+    assert!(f.lib().join("tropolab.scrippo").is_symlink());
+
+    // Works with nested registry paths and single-entry local directories.
+    f.ok(&["install", "llm/shellm", "--as", "sh"]);
+    assert_eq!(compiled_output(&f.lib().join("sh.scrippo"), &[]), "shellm1\n");
+
+    let local_dir = f.root.join("single");
+    fs::create_dir_all(&local_dir).unwrap();
+    fs::write(
+        local_dir.join("widget.scrippo"),
+        "@info\n  --name widget --version 1.0.0\n.() -> w1\n",
+    )
+    .unwrap();
+    f.ok(&["install", local_dir.to_str().unwrap(), "--as", "w"]);
+    assert_eq!(compiled_output(&f.lib().join("w.scrippo"), &[]), "w1\n");
+    fs::write(
+        local_dir.join("widget.scrippo"),
+        "@info\n  --name widget --version 1.1.0\n.() -> w2\n",
+    )
+    .unwrap();
+    assert!(f.ok(&["update", "w"]).contains("updated w@1.1.0"));
+    assert_eq!(compiled_output(&f.lib().join("w.scrippo"), &[]), "w2\n");
+
+    // Validation errors.
+    f.fails(&["install", "llm", "tropolab", "--as", "x"], "--as can only be used when installing a single package");
+    let repo = Repo::new(&f);
+    f.fails(&["install", repo.path(), "--as", "x"], "--as requires a source with a single installable file");
+    f.fails(&["install", "llm", "--as", "scrippo"], "reserved name");
+    f.fails(&["install", "llm", "--as", "bloat"], "reserved name");
+    f.fails(&["install", "llm", "--as", "1bad"], "invalid name");
 }

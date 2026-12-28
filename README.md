@@ -33,7 +33,9 @@ bloat --version
 ```
 
 `-g` / `--global` targets `~/.scrippo` (or `SCRIPPO_HOME`); without it, `new` and `install`
-write to the nearest initialized project's `.scrippo/lib` (run `bloat init` first).
+write to the nearest initialized project's `.scrippo/lib` (run `bloat init` first). Running
+`install`, `update`, or `uninstall` directly from your home directory (`$HOME`) automatically
+uses the global scope.
 
 ## One kind of file
 

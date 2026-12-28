@@ -33,6 +33,7 @@ pub fn candidates(words: &[String]) -> Vec<String> {
 
         match sub {
             "update" => {
+                let global = store::effective_global(global);
                 if !used.contains("scrippo") {
                     out.push("scrippo".to_string());
                 }
@@ -43,6 +44,7 @@ pub fn candidates(words: &[String]) -> Vec<String> {
                 }
             }
             "uninstall" => {
+                let global = store::effective_global(global);
                 for item in store::list(global).unwrap_or_default() {
                     if !used.contains(item.name.as_str()) {
                         out.push(item.name);

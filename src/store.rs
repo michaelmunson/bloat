@@ -123,6 +123,26 @@ pub struct Location {
     pub destination: PathBuf,
 }
 
+/// Whether the current working directory is the user's home directory (`$HOME`).
+pub fn is_home_dir() -> bool {
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let home = PathBuf::from(home);
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    let home = home.canonicalize().unwrap_or(home);
+    cwd == home
+}
+
+/// Resolve effective global scope for install/update/uninstall: explicit `-g`/`--global`,
+/// or running directly from the user's home directory (`$HOME`).
+pub fn effective_global(global: bool) -> bool {
+    global || is_home_dir()
+}
+
 /// The lib that `new` and `install` write to. The local one needs an initialized project.
 pub fn location(global: bool) -> Result<Location> {
     if global {

@@ -127,9 +127,11 @@ fn run(cli: Cli) -> Result<()> {
             global,
             tag,
             alias,
-        } => run_install(&names, global, tag, alias),
-        Command::Update { names, global } => run_update(&names, global),
-        Command::Uninstall { names, global } => run_uninstall(&names, global),
+        } => run_install(&names, store::effective_global(global), tag, alias),
+        Command::Update { names, global } => run_update(&names, store::effective_global(global)),
+        Command::Uninstall { names, global } => {
+            run_uninstall(&names, store::effective_global(global))
+        }
         Command::List { global } => run_list(global),
         Command::Info { name, global } => run_info(&name, global),
         Command::Configure { options } => config::apply_configure(&options),

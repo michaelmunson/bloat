@@ -1367,3 +1367,51 @@ fn install_as_flag_renames_and_preserves_alias_across_lifecycle() {
     f.fails(&["install", "llm", "--as", "bloat"], "reserved name");
     f.fails(&["install", "llm", "--as", "1bad"], "invalid name");
 }
+
+#[test]
+fn install_update_and_uninstall_from_home_dir_default_to_global() {
+    let f = Fixture::new();
+    let registry = f.registry();
+    registry.entry("util", "1.0.0", ".() -> u1\n");
+
+    let user_home = f.root.join("user-home");
+    let subdir = user_home.join("work");
+    fs::create_dir_all(&subdir).unwrap();
+
+    let run_in = |dir: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_bloat-core"))
+            .current_dir(dir)
+            .env("HOME", &user_home)
+            .env("SCRIPPO_HOME", &f.home)
+            .env("BLOAT_CONFIG", f.root.join("bloat.config"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Subdirectory of $HOME is NOT automatically global.
+    let sub_out = run_in(&subdir, &["install", "util"]);
+    assert!(!sub_out.status.success(), "{}", text(&sub_out));
+    assert!(text(&sub_out).contains("run `bloat init`"), "{}", text(&sub_out));
+
+    // Running directly from $HOME treats install, update, uninstall, and completion as global.
+    let out = run_in(&user_home, &["install", "util"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(f.home.join("lib/util.scrippo").is_symlink());
+    assert!(!user_home.join(".scrippo").exists());
+
+    let comp_update = text(&run_in(&user_home, &["--complete", "--", "update"]));
+    assert!(comp_update.lines().any(|l| l == "util"), "{comp_update}");
+    let comp_uninstall = text(&run_in(&user_home, &["--complete", "--", "uninstall"]));
+    assert!(comp_uninstall.lines().any(|l| l == "util"), "{comp_uninstall}");
+
+    registry.entry("util", "1.1.0", ".() -> u2\n");
+    let out = run_in(&user_home, &["update", "util"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("updated util@1.1.0 (was 1.0.0)"), "{}", text(&out));
+    assert_eq!(compiled_output(&f.home.join("lib/util.scrippo"), &[]), "u2\n");
+
+    let out = run_in(&user_home, &["uninstall", "util"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!f.home.join("lib/util.scrippo").exists());
+}

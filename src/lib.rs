@@ -1,5 +1,6 @@
 //! `bloat`: install, update and remove scrippo files.
 pub mod authored;
+pub mod complete;
 pub mod config;
 pub mod create;
 pub mod editor;

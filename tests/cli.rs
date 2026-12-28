@@ -650,6 +650,28 @@ fn the_scrippo_wrapper_validates_arguments_then_delegates_to_core() {
     let out = run(&["delete", "-g", "wrapped_global"]);
     assert!(out.status.success() && text(&out).contains("kept"), "{}", text(&out));
     assert!(f.home.join("lib/wrapped_global.scrippo").is_file());
+
+    // Wrapper supports --complete and multiple arguments for install/update/uninstall.
+    let comp = text(&run(&["--complete", "--"]));
+    for cmd in ["init", "new", "install", "update", "uninstall", "--help", "--version"] {
+        assert!(comp.lines().any(|l| l == cmd), "{cmd} missing in {comp}");
+    }
+    let reg = f.registry();
+    reg.entry("alpha", "1.0.0", "alpha() -> a\n");
+    reg.entry("beta", "1.0.0", "beta() -> b\n");
+    let out = run(&["install", "alpha", "beta"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(f.lib().join("alpha.scrippo").is_symlink());
+    assert!(f.lib().join("beta.scrippo").is_symlink());
+    reg.entry("alpha", "1.1.0", "alpha() -> a2\n");
+    reg.entry("beta", "1.1.0", "beta() -> b2\n");
+    let out = run(&["update", "alpha", "beta"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("updated alpha@1.1.0") && text(&out).contains("updated beta@1.1.0"), "{}", text(&out));
+    let out = run(&["uninstall", "alpha", "beta"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!f.lib().join("alpha.scrippo").exists());
+    assert!(!f.lib().join("beta.scrippo").exists());
 }
 
 #[test]
@@ -1009,4 +1031,186 @@ fn updating_a_snapshot_from_before_the_rename_moves_it_to_the_bloat_store() {
     assert!(!old_store.join("installs/util").exists());
     assert!(new_store.join("installs/util").is_dir());
     assert_eq!(compiled_output(&public, &[]), "current\n");
+}
+
+#[test]
+fn new_refuses_reserved_names_scrippo_and_bloat() {
+    let f = Fixture::new();
+    f.init();
+    for args in [
+        &["new", "scrippo"][..],
+        &["new", "bloat"],
+        &["new", "scrippo.scrippo"],
+        &["new", "bloat.scrippo"],
+        &["new", "-g", "scrippo"],
+        &["new", "-g", "bloat"],
+    ] {
+        f.fails(args, "reserved name");
+    }
+    assert!(!f.lib().join("scrippo.scrippo").exists());
+    assert!(!f.lib().join("bloat.scrippo").exists());
+    assert!(!f.home.join("lib/scrippo.scrippo").exists());
+    assert!(!f.home.join("lib/bloat.scrippo").exists());
+}
+
+#[test]
+fn multiple_arguments_work_for_install_update_and_uninstall() {
+    let f = Fixture::new();
+    f.init();
+    let registry = f.registry();
+    registry.entry("shell", "1.0.0", "shell() -> s1\n");
+    registry.entry("llm", "1.0.0", "llm() -> l1\n");
+    registry.entry("copy", "1.0.0", "copy() -> c1\n");
+
+    let out = f.ok(&["install", "shell", "llm", "copy"]);
+    assert!(
+        out.contains("installed shell@1.0.0")
+            && out.contains("installed llm@1.0.0")
+            && out.contains("installed copy@1.0.0"),
+        "{out}"
+    );
+    for name in ["shell", "llm", "copy"] {
+        assert!(f.lib().join(format!("{name}.scrippo")).is_symlink());
+    }
+
+    // Partial failure installs valid packages and exits non-zero.
+    registry.entry("extra", "1.0.0", "extra() -> e1\n");
+    let partial = f.run(&["install", "missing", "extra"]);
+    assert!(!partial.status.success(), "{}", text(&partial));
+    assert!(text(&partial).contains("1 install(s) failed"), "{}", text(&partial));
+    assert!(f.lib().join("extra.scrippo").is_symlink());
+
+    // Multi-argument update updates each named package and leaves untouched ones alone.
+    registry.entry("shell", "1.1.0", "shell() -> s2\n");
+    registry.entry("llm", "1.1.0", "llm() -> l2\n");
+    registry.entry("copy", "1.1.0", "copy() -> c2\n");
+    let out = f.ok(&["update", "shell", "llm"]);
+    assert!(out.contains("updated shell@1.1.0") && out.contains("updated llm@1.1.0"), "{out}");
+    assert!(!out.contains("copy"), "{out}");
+    assert!(f.ok(&["info", "copy"]).contains("version:     1.0.0"));
+
+    // Multi-entry group passed by both of its names is updated once, not twice.
+    let repo = Repo::new(&f);
+    f.ok(&["install", repo.path()]);
+    repo.release("1.1.0");
+    let out = f.ok(&["update", "greet", "hello"]);
+    assert_eq!(out.matches("updated greet@1.1.0, hello@1.1.0").count(), 1, "{out}");
+
+    // Multi-argument uninstall removes all named packages.
+    let out = f.ok(&["uninstall", "shell", "llm", "copy"]);
+    assert!(out.contains("shell.scrippo") && out.contains("llm.scrippo") && out.contains("copy.scrippo"), "{out}");
+    for name in ["shell", "llm", "copy"] {
+        assert!(!f.lib().join(format!("{name}.scrippo")).exists());
+    }
+    assert!(f.lib().join("extra.scrippo").is_symlink());
+
+    // Partial failure in multi-argument uninstall still removes valid ones.
+    let partial = f.run(&["uninstall", "nonexistent", "extra"]);
+    assert!(!partial.status.success(), "{}", text(&partial));
+    assert!(text(&partial).contains("1 uninstall(s) failed"), "{}", text(&partial));
+    assert!(!f.lib().join("extra.scrippo").exists());
+}
+
+#[test]
+fn update_scrippo_runs_the_install_script() {
+    let f = Fixture::new();
+    let marker = f.root.join("installed.txt");
+    let script = f.root.join("fake-install.sh");
+    fs::write(
+        &script,
+        format!("#!/usr/bin/env bash\necho updated-scrippo > '{}'\n", marker.display()),
+    )
+    .unwrap();
+
+    // Works without `bloat init`.
+    let out = Command::new(env!("CARGO_BIN_EXE_bloat-core"))
+        .current_dir(&f.project)
+        .env("SCRIPPO_HOME", &f.home)
+        .env("BLOAT_CONFIG", f.root.join("bloat.config"))
+        .env("SCRIPPO_INSTALL_URL", &script)
+        .args(["update", "scrippo"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "updated-scrippo\n");
+
+    // Also works alongside package names in multi-arg update.
+    fs::remove_file(&marker).unwrap();
+    f.init();
+    let registry = f.registry();
+    registry.entry("util", "1.0.0", "util() -> u1\n");
+    f.ok(&["install", "util"]);
+    registry.entry("util", "1.1.0", "util() -> u2\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_bloat-core"))
+        .current_dir(&f.project)
+        .env("SCRIPPO_HOME", &f.home)
+        .env("BLOAT_CONFIG", f.root.join("bloat.config"))
+        .env("SCRIPPO_INSTALL_URL", &script)
+        .args(["update", "scrippo", "util"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "updated-scrippo\n");
+    assert!(text(&out).contains("updated util@1.1.0"), "{}", text(&out));
+
+    // Propagates failure when the installer fails.
+    fs::write(&script, "#!/usr/bin/env bash\nexit 42\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_bloat-core"))
+        .current_dir(&f.project)
+        .env("SCRIPPO_HOME", &f.home)
+        .env("BLOAT_CONFIG", f.root.join("bloat.config"))
+        .env("SCRIPPO_INSTALL_URL", &script)
+        .args(["update", "scrippo"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("scrippo installer failed (exit 42)"), "{}", text(&out));
+}
+
+#[test]
+fn complete_emits_commands_flags_and_scope_aware_names() {
+    let f = Fixture::new();
+    f.init();
+    let registry = f.registry();
+    registry.entry("shell", "1.0.0", "shell() -> s\n");
+    registry.entry("llm", "1.0.0", "llm() -> l\n");
+    f.ok(&["install", "shell"]);
+    f.ok(&["install", "-g", "llm"]);
+    f.ok(&["new", "authored_local"]);
+
+    let lines = |args: &[&str]| -> Vec<String> {
+        f.ok(args).lines().map(String::from).collect()
+    };
+
+    let top = lines(&["--complete", "--"]);
+    for cmd in ["init", "new", "edit", "delete", "install", "update", "uninstall", "list", "info", "configure", "-h", "--help", "-V", "--version"] {
+        assert!(top.iter().any(|c| c == cmd), "{cmd} missing from {top:?}");
+    }
+
+    let install_flags = lines(&["--complete", "--", "install"]);
+    assert_eq!(install_flags, vec!["--global", "--tag", "-g"]);
+    let install_after_global = lines(&["--complete", "--", "install", "-g"]);
+    assert_eq!(install_after_global, vec!["--tag"]);
+    let install_after_tag = lines(&["--complete", "--", "install", "--tag"]);
+    assert!(install_after_tag.is_empty(), "{install_after_tag:?}");
+
+    let update_local = lines(&["--complete", "--", "update"]);
+    assert!(update_local.contains(&"scrippo".into()) && update_local.contains(&"shell".into()) && !update_local.contains(&"llm".into()), "{update_local:?}");
+
+    let update_global = lines(&["--complete", "--", "update", "-g"]);
+    assert!(update_global.contains(&"scrippo".into()) && update_global.contains(&"llm".into()) && !update_global.contains(&"shell".into()), "{update_global:?}");
+    assert!(!update_global.contains(&"-g".into()) && !update_global.contains(&"--global".into()), "{update_global:?}");
+
+    // Already-typed names are omitted on subsequent arguments.
+    let update_second = lines(&["--complete", "--", "update", "shell"]);
+    assert!(!update_second.contains(&"shell".into()) && update_second.contains(&"scrippo".into()), "{update_second:?}");
+
+    let uninstall_local = lines(&["--complete", "--", "uninstall"]);
+    assert!(uninstall_local.contains(&"shell".into()) && !uninstall_local.contains(&"scrippo".into()), "{uninstall_local:?}");
+
+    let edit_local = lines(&["--complete", "--", "edit"]);
+    assert!(edit_local.contains(&"authored_local".into()) && !edit_local.contains(&"shell".into()), "{edit_local:?}");
+
+    let configure_opts = lines(&["--complete", "--", "configure"]);
+    assert_eq!(configure_opts, vec!["editor=", "registry="]);
 }

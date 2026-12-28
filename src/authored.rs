@@ -61,3 +61,45 @@ fn is_install_link(path: &Path) -> bool {
             .any(|part| paths::is_install_store(part.as_os_str()))
     })
 }
+
+/// Authored `<name>.scrippo` stems in scope, for shell completion.
+pub fn list_names(global: bool) -> Vec<String> {
+    let dirs = if global {
+        paths::global_search_dirs()
+    } else {
+        let Ok(cwd) = std::env::current_dir() else {
+            return Vec::new();
+        };
+        paths::local_lib_dir(&cwd)
+            .into_iter()
+            .chain([cwd])
+            .collect()
+    };
+
+    let mut names = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() || is_install_link(&path) {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some(stem) = file_name.strip_suffix(".scrippo") {
+                if !stem.is_empty() && !stem.starts_with('.') {
+                    names.push(stem.to_string());
+                }
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}

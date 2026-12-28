@@ -22,9 +22,9 @@ bloat init                         # create .scrippo in this directory
 bloat new <name> [-g]              # create a starter file in lib, open your editor
 bloat edit <name> [-g]             # open a file you wrote
 bloat delete <name> [-g]           # delete one, after asking
-bloat install <name> [-g]          # registry name, Git URL/repository, or directory
-bloat update [<name>] [-g]         # one install, or everything in the scope
-bloat uninstall <name> [-g]
+bloat install <name>... [-g]       # registry names, Git URLs/repositories, or directories
+bloat update [<name>...] [-g]      # one or more installs, `scrippo`, or everything in scope
+bloat uninstall <name>... [-g]
 bloat list [-g]
 bloat info <name> [-g]             # installed metadata, else the registry's entry
 bloat configure [<key>=<value>]    # print / set settings: registry, editor

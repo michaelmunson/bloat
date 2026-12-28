@@ -3,10 +3,15 @@ use anyhow::{Context, Result, bail};
 use scriptopotamus::paths;
 use std::path::PathBuf;
 
+const RESERVED_NAMES: [&str; 2] = ["scrippo", "bloat"];
+
 /// Create `<name>.scrippo` in the project's `.scrippo/lib` (or the global lib), where it can
 /// be run and imported by name.
 pub fn create(global: bool, name: &str) -> Result<PathBuf> {
     let stem = paths::validate_name(name)?;
+    if RESERVED_NAMES.contains(&stem.as_str()) {
+        bail!("cannot create a script named '{stem}' (reserved name)");
+    }
     let file = format!("{stem}.scrippo");
     let path = crate::store::location(global)?.destination.join(&file);
 

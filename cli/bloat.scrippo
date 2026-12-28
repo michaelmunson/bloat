@@ -2,11 +2,14 @@
 core()
   local bin="${BLOAT_CORE:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/bloat-core}"
   [[ -x $bin ]] || bin=bloat-core
-  "$bin" "$@"
+  exec "$bin" "$@"
 
 if [[ ${1-} == -V || ${1-} == --version ]]
   core --version
-  exit 0
+
+if [[ ${1-} == --complete ]]
+  shift
+  core --complete "$@"
 
 #? Initialize a new bloat project (creates .scrippo here)
 .init()
@@ -42,9 +45,10 @@ if [[ ${1-} == -V || ${1-} == --version ]]
   [[ $global == true ]] && args+=(--global)
   core delete "${args[@]}" -- "$name"
 
-#? Install: <name> is a registry name, a Git URL or a directory (use ./dir for a directory)
+#? Install one or more files: each <name> is a registry name, a Git URL or a directory (use ./dir for a directory)
 .install(
   name
+  [more...]
   #? Install into ~/.scrippo (or SCRIPPO_HOME) instead of the current project
   [-g / --global]
   #? Exact stable version tag to install from a Git repository (default: highest)
@@ -53,27 +57,31 @@ if [[ ${1-} == -V || ${1-} == --version ]]
   args=()
   [[ $global == true ]] && args+=(--global)
   [[ -n ${tag-} ]] && args+=(--tag "$tag")
-  core install "${args[@]}" -- "$name"
+  core install "${args[@]}" -- "$name" "${more[@]}"
 
-#? Update one install, or everything installed when no name is given
+#? Update one or more installs, `scrippo` itself, or everything installed when no name is given
 .update(
-  [name]
+  [names...]
   #? Update in ~/.scrippo (or SCRIPPO_HOME) instead of the current project
   [-g / --global]
 )
   args=()
   [[ $global == true ]] && args+=(--global)
-  core update "${args[@]}" ${name:+"$name"}
+  if (( ${#names[@]} > 0 ))
+    core update "${args[@]}" -- "${names[@]}"
+  else
+    core update "${args[@]}"
 
-#? Remove an installed file
+#? Remove one or more installed files
 .uninstall(
   name
+  [more...]
   #? Remove from ~/.scrippo (or SCRIPPO_HOME) instead of the current project
   [-g / --global]
 )
   args=()
   [[ $global == true ]] && args+=(--global)
-  core uninstall "${args[@]}" -- "$name"
+  core uninstall "${args[@]}" -- "$name" "${more[@]}"
 
 #? List installed files
 .list([-g / --global])

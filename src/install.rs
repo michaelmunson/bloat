@@ -77,9 +77,99 @@ pub fn install(request: &Request) -> Result<Installed> {
     }
 }
 
+pub const DEFAULT_INSTALL_URL: &str =
+    "https://raw.githubusercontent.com/michaelmunson/scrippo/main/install.sh";
+
+/// Run the official `scrippo` installer script to install the latest `scrippo` and `bloat`.
+pub fn update_scrippo() -> Result<()> {
+    let url = std::env::var("SCRIPPO_INSTALL_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_INSTALL_URL.to_string());
+
+    let tmp = tempfile::Builder::new()
+        .prefix("scrippo-update-")
+        .suffix(".sh")
+        .tempfile()
+        .context("failed to create temporary installer file")?;
+
+    let local_path = url.strip_prefix("file://").unwrap_or(&url);
+    if !url.contains("://") || url.starts_with("file://") {
+        let script = fs::read(local_path)
+            .with_context(|| format!("failed to read installer script {local_path}"))?;
+        fs::write(tmp.path(), script)?;
+    } else {
+        let status = Command::new("curl")
+            .args(["-fsSL", &url, "-o"])
+            .arg(tmp.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .context("failed to run curl to download the scrippo installer")?;
+        if !status.success() {
+            bail!("failed to download scrippo installer from {url}");
+        }
+    }
+
+    let status = Command::new("bash")
+        .arg(tmp.path())
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .context("failed to run scrippo installer")?;
+    if !status.success() {
+        bail!(
+            "scrippo installer failed{}",
+            status
+                .code()
+                .map(|code| format!(" (exit {code})"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 pub struct GroupUpdate {
     pub label: String,
     pub result: Result<Outcome>,
+}
+
+/// Update `group` to the newest version of the source it was installed from.
+pub fn update_group(group: &Group, global: bool) -> GroupUpdate {
+    let label = group
+        .manifest
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let origin = Origin {
+        repository: group
+            .manifest
+            .registry
+            .as_deref()
+            .map(source::normalize_repository)
+            .unwrap_or_else(|| group.manifest.repository.clone()),
+        revision: if group.manifest.registry.is_some() {
+            Revision::Head
+        } else {
+            Revision::LatestTag
+        },
+        registry: group.manifest.registry.clone(),
+        names: Some(
+            group
+                .manifest
+                .entries
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect(),
+        ),
+        id: Some(group.id.clone()),
+    };
+    let result = execute(&origin, global, Some(group));
+    GroupUpdate { label, result }
 }
 
 /// Update `name` (or everything installed in the scope when `None`) to the newest version
@@ -97,41 +187,8 @@ pub fn update(name: Option<&str>, global: bool) -> Result<Vec<GroupUpdate>> {
         None => store::groups(global)?,
     };
     Ok(groups
-        .into_iter()
-        .map(|group| {
-            let label = group
-                .manifest
-                .entries
-                .iter()
-                .map(|entry| entry.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let origin = Origin {
-                repository: group
-                    .manifest
-                    .registry
-                    .as_deref()
-                    .map(source::normalize_repository)
-                    .unwrap_or_else(|| group.manifest.repository.clone()),
-                revision: if group.manifest.registry.is_some() {
-                    Revision::Head
-                } else {
-                    Revision::LatestTag
-                },
-                registry: group.manifest.registry.clone(),
-                names: Some(
-                    group
-                        .manifest
-                        .entries
-                        .iter()
-                        .map(|entry| entry.name.clone())
-                        .collect(),
-                ),
-                id: Some(group.id.clone()),
-            };
-            let result = execute(&origin, global, Some(&group));
-            GroupUpdate { label, result }
-        })
+        .iter()
+        .map(|group| update_group(group, global))
         .collect())
 }
 

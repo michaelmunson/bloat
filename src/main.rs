@@ -2,10 +2,12 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use scriptopotamus::paths;
 use bloat::authored;
+use bloat::complete;
 use bloat::config::{self, Config};
 use bloat::install::{self, Outcome, Request};
 use bloat::source::{self, Target};
 use bloat::{editor, registry, store, table};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -43,9 +45,10 @@ enum Command {
     },
     /// Install from the registry, a Git repository, or a directory
     Install {
-        /// A registry name, a Git URL/repository, or a directory (use ./name for a directory
+        /// Registry names, Git URLs/repositories, or directories (use ./name for a directory
         /// whose name is also a valid registry name)
-        name: String,
+        #[arg(required = true)]
+        names: Vec<String>,
         /// Install into ~/.scrippo (or SCRIPPO_HOME) instead of the current project
         #[arg(short, long)]
         global: bool,
@@ -53,15 +56,16 @@ enum Command {
         #[arg(long, value_name = "VERSION")]
         tag: Option<String>,
     },
-    /// Update one install, or everything installed when no name is given
+    /// Update one or more installs, `scrippo` itself, or everything installed when no name is given
     Update {
-        name: Option<String>,
+        names: Vec<String>,
         #[arg(short, long)]
         global: bool,
     },
-    /// Remove an installed file
+    /// Remove one or more installed files
     Uninstall {
-        name: String,
+        #[arg(required = true)]
+        names: Vec<String>,
         #[arg(short, long)]
         global: bool,
     },
@@ -84,6 +88,15 @@ enum Command {
 }
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).is_some_and(|arg| arg == "--complete") {
+        let words = match raw_args.get(2).map(String::as_str) {
+            Some("--") => &raw_args[3..],
+            _ => &raw_args[2..],
+        };
+        complete::emit(words);
+        return;
+    }
     if let Err(err) = run(Cli::parse()) {
         eprintln!("bloat: {err:#}");
         std::process::exit(1);
@@ -106,21 +119,36 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Edit { name, global } => run_edit(&name, global),
         Command::Delete { name, global } => run_delete(&name, global),
-        Command::Install { name, global, tag } => run_install(&name, global, tag),
-        Command::Update { name, global } => run_update(name.as_deref(), global),
-        Command::Uninstall { name, global } => {
-            for path in store::uninstall(global, &name)? {
-                println!("removed {}", path.display());
-            }
-            Ok(())
-        }
+        Command::Install { names, global, tag } => run_install(&names, global, tag),
+        Command::Update { names, global } => run_update(&names, global),
+        Command::Uninstall { names, global } => run_uninstall(&names, global),
         Command::List { global } => run_list(global),
         Command::Info { name, global } => run_info(&name, global),
         Command::Configure { options } => config::apply_configure(&options),
     }
 }
 
-fn run_install(name: &str, global: bool, tag: Option<String>) -> Result<()> {
+fn run_install(names: &[String], global: bool, tag: Option<String>) -> Result<()> {
+    if names.len() == 1 {
+        return install_one(&names[0], global, tag);
+    }
+    if !global {
+        store::location(false)?;
+    }
+    let mut failed = 0;
+    for name in names {
+        if let Err(err) = install_one(name, global, tag.clone()) {
+            failed += 1;
+            eprintln!("bloat: {name}: {err:#}");
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} install(s) failed");
+    }
+    Ok(())
+}
+
+fn install_one(name: &str, global: bool, tag: Option<String>) -> Result<()> {
     let target = source::classify(name);
     let request = Request {
         target: target.clone(),
@@ -135,6 +163,33 @@ fn run_install(name: &str, global: bool, tag: Option<String>) -> Result<()> {
         }
     }
     print_installed(&result?, "installed");
+    Ok(())
+}
+
+fn run_uninstall(names: &[String], global: bool) -> Result<()> {
+    if names.len() == 1 {
+        for path in store::uninstall(global, &names[0])? {
+            println!("removed {}", path.display());
+        }
+        return Ok(());
+    }
+    let mut failed = 0;
+    for name in names {
+        match store::uninstall(global, name) {
+            Ok(paths) => {
+                for path in paths {
+                    println!("removed {}", path.display());
+                }
+            }
+            Err(err) => {
+                failed += 1;
+                eprintln!("bloat: {name}: {err:#}");
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} uninstall(s) failed");
+    }
     Ok(())
 }
 
@@ -159,13 +214,64 @@ fn print_installed(installed: &install::Installed, verb: &str) {
     }
 }
 
-fn run_update(name: Option<&str>, global: bool) -> Result<()> {
-    let updates = install::update(name, global)?;
-    if updates.is_empty() {
-        println!("nothing installed");
-        return Ok(());
+fn run_update(names: &[String], global: bool) -> Result<()> {
+    if names.is_empty() {
+        let updates = install::update(None, global)?;
+        if updates.is_empty() {
+            println!("nothing installed");
+            return Ok(());
+        }
+        return report_updates(updates, 0);
     }
+
+    if names.len() == 1 {
+        if names[0] == "scrippo" {
+            return install::update_scrippo();
+        }
+        let updates = install::update(Some(&names[0]), global)?;
+        return report_updates(updates, 0);
+    }
+
     let mut failed = 0;
+    let mut updated_scrippo = false;
+    let mut seen_groups = HashSet::new();
+    let mut updates = Vec::new();
+    let scope = if global { "globally" } else { "here" };
+
+    for name in names {
+        if name == "scrippo" {
+            if !updated_scrippo {
+                updated_scrippo = true;
+                if let Err(err) = install::update_scrippo() {
+                    failed += 1;
+                    eprintln!("bloat: scrippo: {err:#}");
+                }
+            }
+            continue;
+        }
+        match store::find(global, name) {
+            Ok(found) if found.is_empty() => {
+                failed += 1;
+                eprintln!("bloat: {name}: not installed {scope}");
+            }
+            Ok(found) => {
+                for group in found {
+                    if seen_groups.insert(group.dir.clone()) {
+                        updates.push(install::update_group(&group, global));
+                    }
+                }
+            }
+            Err(err) => {
+                failed += 1;
+                eprintln!("bloat: {name}: {err:#}");
+            }
+        }
+    }
+
+    report_updates(updates, failed)
+}
+
+fn report_updates(updates: Vec<install::GroupUpdate>, mut failed: usize) -> Result<()> {
     for update in updates {
         match update.result {
             Ok(Outcome::Installed(installed)) => print_installed(&installed, "updated"),
